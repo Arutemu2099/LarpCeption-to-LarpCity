@@ -9,6 +9,8 @@
 //! `LARP_RECOMP=0` disables all subsystems.
 
 pub mod mem;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod sync;
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
