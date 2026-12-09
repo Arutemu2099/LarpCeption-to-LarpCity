@@ -1675,13 +1675,9 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                // Normal priority: at BELOW_NORMAL the reaper can starve under heavy
+                // subrender worker load, filling its bounded queue and forcing inline
+                // COM drops on recording/submit threads.
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -2402,6 +2398,13 @@ static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
 /// Sets what the runtime prints with each report, in every build.
 pub fn on_every_report(report: fn()) {
     let _ = ON_EVERY_REPORT.set(report);
+}
+
+static ON_FRAME_PRESENT: OnceLock<fn(u32, u64)> = OnceLock::new();
+
+/// Sets a lightweight per-frame callback `(interval_us, total_draws)`.
+pub fn on_frame_present(cb: fn(u32, u64)) {
+    let _ = ON_FRAME_PRESENT.set(cb);
 }
 
 /// What each of the layer's threads that does a frame's work beside the
@@ -3164,6 +3167,41 @@ fn create() -> windows::core::Result<Host> {
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
+        // Disable D3D12 / driver background shader recompilation ("D3D Background Thread"s)
+        // by default: on CPU-bound systems (0 ms GPU wait), NVIDIA's background compiler threads
+        // burn 15-35% of all CPU across 3-6 cores for minutes during gameplay, causing heavy
+        // frame-time drops and stutters. Set `LARP_D3D_BG_WORK=1` to keep driver background work on.
+        if !std::env::var_os("LARP_D3D_BG_WORK").is_some_and(|v| v == "1") {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
+            };
+            match device.cast::<ID3D12Device6>() {
+                Ok(dev6) => {
+                    match dev6.SetBackgroundProcessingMode(
+                        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                        None,
+                        None,
+                    ) {
+                        Ok(()) => {
+                            tracing::info!(
+                                "host device: D3D12 background shader recompilation disabled (SetBackgroundProcessingMode)"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::info!(
+                                error = %e,
+                                "host device: SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK) refused (Windows Developer Mode required)"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "host device: ID3D12Device6 unavailable");
+                }
+            }
+        }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -3209,9 +3247,6 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        // NVIDIA's graphics stages read user data at rows the driver cannot know
-        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `LARP_HOST_FLOAT` only acts there too.
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
@@ -3226,6 +3261,7 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3252,6 +3288,75 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it.
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = match driver {
+        Some(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            if vendor == 0x10de {
+                let public = Host::nvidia_driver_version_from_umd(v);
+                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
+            }
+            text
+        }
+        None => "driver version not given by the system".to_owned(),
+    };
+    let budget = match budget_mb {
+        Some(mb) => format!("the system's budget for this process {mb} MB"),
+        None => "budget not given by the system".to_owned(),
+    };
+    format!(
+        "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
+    )
+}
+
+/// Says [`card_line`] for the host device's adapter in the log's summary
+/// lines, and keeps it for the summary a crashed run ends with.
+fn say_card(adapter: Option<&IDXGIAdapter3>) {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    let line = adapter.and_then(|adapter| unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let budget = adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+            .is_ok()
+            .then_some(own.Budget >> 20);
+        Some(card_line(
+            name.trim(),
+            desc.VendorId,
+            desc.DeviceId,
+            driver,
+            (desc.DedicatedVideoMemory >> 20) as u64,
+            budget,
+        ))
+    });
+    let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
+    larp_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
+    println!("{line}");
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(
+        card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
+        "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \
+         591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB"
+    );
+    assert_eq!(
+        card_line("AMD Radeon RX 7800 XT", 0x1002, 0x747e, None, 16_368, None),
+        "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
+         16368 MB of its own memory, budget not given by the system"
+    );
 }
 
 /// Selects the first high-performance hardware D3D12 adapter that supports
@@ -8120,7 +8225,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.dst_at,
                     len: send.len,
                 });
             }
@@ -8187,7 +8292,7 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_at, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8233,7 +8338,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.dst_at,
                     len: send.len,
                 })
                 .collect();
@@ -8265,7 +8370,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_at, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8359,6 +8464,15 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        struct CopyPhaseGuard(u64);
+        impl Drop for CopyPhaseGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    larp_core::phase::copy_send_done(larp_core::phase::now_us().saturating_sub(self.0));
+                }
+            }
+        }
+        let _copy_phase = CopyPhaseGuard(if larp_core::phase::enabled() { larp_core::phase::now_us().max(1) } else { 0 });
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -8710,14 +8824,21 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(
+            seen: &mut Vec<Seen>,
+            seen_idx: &mut FastMap<usize, usize>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = seen_idx.get(&key) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let idx = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            seen_idx.insert(key, idx);
+            Some(idx)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -8731,6 +8852,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -8743,7 +8865,7 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -8763,7 +8885,10 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (
+                                find(&mut seen, &mut seen_idx, from),
+                                find(&mut seen, &mut seen_idx, into),
+                            ) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -8786,7 +8911,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut seen_idx, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -10502,6 +10627,12 @@ impl Host {
         send();
     }
 
+    /// Geometry tile updates must follow earlier uploads to the same
+    /// reserved buffers. The wait covers work already sent to the copy queue.
+    pub(crate) fn geometry_tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// A send mapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
@@ -10885,6 +11016,15 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        struct SubmitPhaseGuard(u64);
+        impl Drop for SubmitPhaseGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    larp_core::phase::host_submit_done(self.0, larp_core::phase::now_us());
+                }
+            }
+        }
+        let _submit_phase = SubmitPhaseGuard(if larp_core::phase::enabled() { larp_core::phase::now_us().max(1) } else { 0 });
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -13285,6 +13425,108 @@ impl HostList {
         first
     }
 
+    /// Batched equivalent of calling `shadow.refresh(self, from, to - from, Ask::sized(Who::HeapViews, to - from))`
+    /// for every `(shadow, from, to)` in `spans`, with at most one whole refresh per frame for unwatched copies.
+    /// Acquires `self.deferred()` once instead of once per span (~6,000+ mutex lock/unlocks per frame).
+    pub(crate) fn refresh_heap_spans(
+        &self,
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
+        frame: u64,
+    ) {
+        #[cfg(feature = "diagnostics")]
+        let mut diag_open: Vec<(std::sync::Arc<crate::bufobj::Object>, u64, u64, u64)> = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let (mut held_new, mut held_again) = (0u64, 0u64);
+        {
+            let mut deferred = self.deferred();
+            let extra = spans.len().saturating_sub(deferred.copies_held.len());
+            if extra > 0 {
+                deferred.copies_held.reserve(extra);
+            }
+            for (shadow, from, to) in spans {
+                if shadow.unwatched() && !shadow.try_mark_whole_frame(frame) {
+                    continue;
+                }
+                let asked = to - from;
+                if shadow.only_held() {
+                    let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                    let first = match deferred.copies_held.entry(copy) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(shadow.clone());
+                            true
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => false,
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    if first {
+                        held_new += 1;
+                    } else {
+                        held_again += 1;
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = first;
+                    if let Some(object) = shadow.uploaded_object() {
+                        if object.lock_open()
+                            && !deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
+                        {
+                            deferred.open_uses.push(object.clone());
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let len = shadow.clamp_len(*from, asked);
+                                diag_open.push((object.clone(), *from, asked, len));
+                            }
+                        }
+                        continue;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if shadow.is_fed() {
+                        if crate::heapfeed::check_on() {
+                            let len = shadow.clamp_len(*from, asked);
+                            deferred.fed_reads.note(
+                                *from,
+                                len,
+                                Ask::sized(crate::askwhy::Who::HeapViews, asked),
+                            );
+                        }
+                        continue;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let len = shadow.clamp_len(*from, asked);
+                        crate::regions::kept(*from as usize, len as usize);
+                    }
+                } else {
+                    let len = shadow.clamp_len(*from, asked) as usize;
+                    let address = *from as usize;
+                    let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+                    if deferred.refreshed.insert(key) {
+                        deferred.copies.push(Step::Refresh(
+                            shadow.clone(),
+                            address,
+                            len,
+                            Ask::sized(crate::askwhy::Who::HeapViews, asked),
+                        ));
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            if held_new > 0 {
+                drawstat::add(drawstat::COPIES_HELD, held_new);
+            }
+            if held_again > 0 {
+                drawstat::add(drawstat::COPIES_HELD_AGAIN, held_again);
+            }
+            let ask = Ask::sized(crate::askwhy::Who::HeapViews, 0);
+            for (object, address, asked, len) in diag_open {
+                crate::bufobj::used_open(&object);
+                crate::bufobj::rings::used(&object, address, asked, len, ask.who_words());
+            }
+        }
+    }
+
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
@@ -13341,6 +13583,11 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Whether `first_use(key)` was recorded on this list since its last reset.
+    pub(crate) fn used(&self, key: usize) -> bool {
+        self.deferred().textures.contains(&key)
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -14785,8 +15032,21 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        let interval_us = if let Some(before) = self.presented.replace(now) {
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            us
+        } else {
+            0
+        };
+        let total_drawn = crate::draw::drawn();
+        if let Some(cb) = ON_FRAME_PRESENT.get() {
+            cb(interval_us, total_drawn);
+        }
+        if larp_core::phase::enabled() {
+            static PREV_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let prev = PREV_DRAWN.swap(total_drawn, Ordering::Relaxed);
+            larp_core::phase::present_end(total_drawn.saturating_sub(prev));
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -15095,7 +15355,10 @@ impl Meter {
                 busy = busy_text(busy),
             );
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                tracing::info!("{}", card_memory_line(groups));
+                let line = card_memory_line(groups);
+                // Kept for the summary a crashed run ends with.
+                larp_core::runinfo::set("card memory", line.trim_start());
+                tracing::info!("{line}");
             }
             crate::reflex::line();
             crate::cardzones::report();
@@ -18650,8 +18913,6 @@ fn switch_borderless(hwnd: HWND) {
         } else {
             m.bottom - m.top
         };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(

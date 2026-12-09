@@ -13,6 +13,8 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
 use larp_hle::heapfeed::{self, Event};
 
+mod view_guard;
+
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
@@ -195,7 +197,12 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    // On Xbox UMA, `xmem_cache_writeback_range` (`0x4e4b670`) only runs a
+    // `clwb` cache-line writeback loop so the console GPU sees CPU writes in
+    // unified DRAM. On PC with `heapfeed::on()`, the host GPU never reads
+    // title memory directly (Larp already copied the range to upload memory
+    // via CPU), so skipping `clwb` avoids evicting hot CPU cache lines.
+    0
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -1569,5 +1576,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
+    // Bounded probe guard on `frameheap_view_finish_fill_items` (LARP_VIEW_FINISH_GUARD=0 disables).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { view_guard::install(blake3_hex, base) };
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }

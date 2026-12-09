@@ -242,11 +242,22 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = match counts_heap_for(true) {
+        CountsHeap::CpuShared => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+            (counts, data as usize)
+        }
+        CountsHeap::DeviceLocal => unreachable!(),
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = match counts_heap_for(false) {
+        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?,
+        CountsHeap::CpuShared => unreachable!(),
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -260,7 +271,7 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -310,6 +321,28 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// Byte size of the counts buffer (`u252`).
+const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
+
+/// Heap selection for `Ready::counts` (`u252`).
+///
+/// Only `diagnostics` builds read `counts_data` on the CPU. Release builds bind
+/// `counts` exclusively as a GPU root UAV, so allocating it in device-local
+/// `DEFAULT` VRAM avoids PCIe L0 atomic serialization on RT `InterlockedAdd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    DeviceLocal,
+    CpuShared,
+}
+
+const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
+    if diagnostics {
+        CountsHeap::CpuShared
+    } else {
+        CountsHeap::DeviceLocal
+    }
+}
 
 // ---- the pool ----
 
@@ -1995,14 +2028,20 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
+/// Reads a `T` of title memory (fast in-place read with VEH fault backstop,
+/// falling back to `host::read_into` only on fault — avoids thousands of
+/// `ReadProcessMemory` kernel syscalls per frame reading CPU-side RT structs).
+#[inline]
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at < 0x1_0000 {
         return None;
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    if crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), bytes.len()) {
+        return Some(v);
+    }
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
@@ -2629,6 +2668,32 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Use the same policy for the size query and the build. Only geometry
+/// that cannot be updated in place is eligible for the static fast-trace
+/// policy (`LARP_RT_PREFER_STATIC_TRACE=0` disables it).
+fn traversal_flags(top: bool, flags: u32) -> u32 {
+    const UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    static PREFER_STATIC: OnceLock<bool> = OnceLock::new();
+    if top || flags & UPDATE != 0 {
+        return flags;
+    }
+    let enabled = *PREFER_STATIC.get_or_init(|| {
+        std::env::var("LARP_RT_PREFER_STATIC_TRACE").ok().map(|v| v.trim() != "0").unwrap_or(true)
+    });
+    if !enabled || flags & (FAST_BUILD | FAST_TRACE) == FAST_TRACE {
+        return flags;
+    }
+    let selected = (flags & !FAST_BUILD) | FAST_TRACE;
+    static FIRST_CHANGED: std::sync::Once = std::sync::Once::new();
+    FIRST_CHANGED.call_once(|| {
+        tracing::info!(original = flags, selected, "ray tracing: static BLAS PREFER_FAST_TRACE enabled")
+    });
+    selected
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2644,7 +2709,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(traversal_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {

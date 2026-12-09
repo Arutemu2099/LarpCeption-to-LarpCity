@@ -33,6 +33,8 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+pub(crate) mod heapahead;
+pub mod inplace;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
@@ -68,13 +70,13 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
-/// The diagnostics build's counting allocator, for the binary to wrap its
-/// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+mod cullfirst;
 pub mod descriptor;
 pub mod device;
 mod draw;
+pub use draw::set_defer_heap_pass;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
@@ -141,7 +143,7 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    on_failure, on_frame_present, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

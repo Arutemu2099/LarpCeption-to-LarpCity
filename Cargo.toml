@@ -18,8 +18,10 @@ larp-hle = { path = "crates/larp-hle" }
 larp-gpu = { path = "crates/larp-gpu" }
 larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
+larp-deflate = { path = "crates/larp-deflate" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
+larp-recomp = { path = "crates/larp-recomp" }
 larp-tracy = { path = "crates/larp-tracy" }
 
 # External crates
@@ -83,3 +85,9 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Maximum cross-crate optimization (Fat LTO + single codegen unit).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

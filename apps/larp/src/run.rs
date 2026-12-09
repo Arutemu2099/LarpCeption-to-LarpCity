@@ -223,6 +223,9 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    larp_core::phase::init();
+    larp_loader::start_rea_profiler(image.base(), image.info().size_of_image as usize);
+    larp_hle::on_frame_present(larp_loader::rea_profiler_frame);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -237,6 +240,11 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    // Task-graph join wake fix (byte-verified retail build only; LARP_JOIN_WAKE=0 disables).
+    // Must install BEFORE `render_phases` (which detours `Job_PoolWakeWorkers` 0x4da4240 for
+    // `LARP_JOB_FUTEX`); at runtime `joinwake` calls through `base + 0x4da4240` seamlessly.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -273,6 +281,27 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // 16-bit record-set overflow guard (byte-verified retail build only; LARP_RECSET_GUARD=0 disables).
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
+        unsafe { larp_hle::recguard::install(image.base(), size, known) };
+        // Surgical native-Rust recompilation of hot pure-CPU title functions (`LARP_RECOMP=1`,
+        // default ON for Mode 1 safe CPU set; `LARP_RECOMP=0` or per-subsystem `LARP_RECOMP_<MOD>=0`
+        // disables). Installed AFTER all larp hooks so every existing hook owns its prologue cleanly.
+        if known {
+            let _recomp = unsafe {
+                larp_recomp::apply_asked(
+                    image.base(),
+                    size,
+                    0,
+                    256,
+                    larp_recomp::mem::Callbacks::default(),
+                )
+            };
+        }
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -287,6 +316,9 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // CPUID-aware console instruction patching (auto-enabled on Intel / non-Zen CPUs lacking
+    // hardware clzero/mwaitx; cleanly skipped on AMD Zen CPUs with native hardware support).
+    larp_loader::patches_start(image.base());
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };

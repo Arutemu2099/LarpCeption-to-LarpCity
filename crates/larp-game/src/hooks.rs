@@ -352,31 +352,11 @@ pub struct Capacities {
 /// `hooks.rs` `range_allocator`).
 #[derive(Debug, Clone, Copy)]
 pub struct RangeAllocator {
-    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`, `.pdata`
-    /// `0xBC0380..0xBC0442`, one caller at `+0x82CD41`): reads slot A's and
-    /// slot B's sizes, then frees and allocates on whichever is short, and
-    /// ends in a tail call that reads the slot again. Wrapped whole so the
-    /// read, the four helper calls and the tail call are one step under the
-    /// allocator's lock.
     pub slot_ensure: Function,
-    /// Offset in the image of the allocator's recursive critical section:
-    /// the lock object, its lock entry (`+0x4B40`, which counts its owner's
-    /// re-entries) and its unlock entry (`+0x4D9DAB0`). The helpers the slot
-    /// ensure calls take the same object, so the wrapper's lock nests.
     pub lock_object: usize,
     pub lock: usize,
     pub unlock: usize,
-    /// `is_free_node`'s head check (`+0xAD52DB`), `je` -> `jbe`: the two
-    /// list heads are the array's last two nodes (`capacity-2`,
-    /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
-    /// half, -1 included, and every legal node index means what it did.
     pub is_free_node_head: Load,
-    /// Offsets in the image of the allocator's globals: the node array's
-    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
-    /// `+0x908F02E`) and the two reserved list heads (u16,
-    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
-    /// the capacity's last two nodes. Logged once at the first slot ensure,
-    /// to see on the running image that they are what the patch assumes.
     pub capacity: usize,
     pub watermark: usize,
     pub head_a: usize,
@@ -1749,7 +1729,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
     }),
-    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+<<<<<<< HEAD
     range_allocator: Some(RangeAllocator {
         slot_ensure: Function {
             rva: 0xBC_0380,
@@ -1759,7 +1739,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock_object: 0x76B_8E70,
         lock: 0x4B40,
         unlock: 0x4D9_DAB0,
-        // cmp word [908F030h], cx; je short (the free node's head check).
         is_free_node_head: Load {
             rva: 0xAD_52DB,
             old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],

@@ -273,6 +273,15 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// Wraps a layer-owned closed host list (e.g. `crate::heapahead`) as a `Detached`.
+    pub(crate) fn own(host: crate::host::HostList) -> Detached {
+        Detached {
+            host,
+            _uploads: Vec::new(),
+            _state: None,
+        }
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -344,7 +353,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
+pub(crate) fn spare_list() -> Option<crate::host::HostList> {
     idle_list().or_else(|| {
         crate::host::host().and_then(|h| {
             let mut list = h.new_closed_list().ok()?;
@@ -1228,11 +1237,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 return true;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
-                &through,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            // The temporary becomes the source and the original buffer
+            // becomes the destination within this ExecuteCommandLists scope.
+            list.list.ResourceBarrier(&[
+                crate::host::transition(&through, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                crate::host::transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);

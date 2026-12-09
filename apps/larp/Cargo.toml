@@ -14,8 +14,8 @@ larp-loader.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
-# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
+larp-recomp.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
@@ -44,6 +44,8 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Flush LLVM PGO counters before TerminateProcess during -Cprofile-generate runs.
+pgo-gen = ["larp-hle/pgo-gen"]
 
 [lints]
 workspace = true

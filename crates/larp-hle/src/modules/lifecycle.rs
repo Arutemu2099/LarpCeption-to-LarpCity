@@ -285,6 +285,35 @@ fn hook(hwnd: HWND) {
     }
     super::theme::apply(hwnd);
     detach_ime(hwnd);
+    #[cfg(feature = "pgo-gen")]
+    start_pgo_stop_watcher();
+}
+
+#[cfg(feature = "pgo-gen")]
+fn start_pgo_stop_watcher() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Ok(path) = std::env::var("LARP_PGO_STOP_FILE") else {
+            return;
+        };
+        let path = path.trim().to_owned();
+        if path.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("pgo-stop-watch".into())
+            .spawn(move || {
+                let p = std::path::Path::new(&path);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if p.exists() {
+                        tracing::info!(path = %path, "PGO: stop file detected, triggering clean end_title()");
+                        end_title("pgo stop file", Box::new(|| {}));
+                        break;
+                    }
+                }
+            });
+    });
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -462,6 +491,16 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    #[cfg(feature = "pgo-gen")]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: Linked by `-Cprofile-generate` (`compiler-rt` profile runtime).
+        // Calling explicitly ensures `.profraw` flushes before `TerminateProcess`.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "PGO: flushed LLVM profile before TerminateProcess");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
