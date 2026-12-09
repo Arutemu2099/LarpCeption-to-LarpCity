@@ -369,6 +369,23 @@ fn flush_denormals() -> bool {
     })
 }
 
+/// Whether the SetThreadPriority rewrite is active (`LARP_PRIORITY_REWRITE`):
+/// `1` or `on` enables; unset, `0`, or `off` passes through (default OFF).
+fn priority_rewrite_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_PRIORITY_REWRITE").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("1") | Some("on") | Some("true") | Some("yes")
+        )
+    })
+}
+
+/// Clamp a thread priority value to the valid Win32 range (-15..=15).
+fn clamp_priority(v: i32) -> i32 {
+    v.clamp(-15, 15)
+}
+
 /// Sets flush-to-zero and denormals-are-zero on the calling thread, as the
 /// console runs title code. Prevents 10-100x x86 microcode denormal stalls
 /// in decaying reverb/filter tails and audio/physics math.
@@ -483,6 +500,9 @@ fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mu
 /// the call passes through unchanged.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32) -> i32 {
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if !priority_rewrite_enabled() {
+        return set(thread, priority);
+    }
     let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
     let rva = if tid != 0 {
         THREAD_ENTRY_RVA
@@ -496,10 +516,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
     if let Some(rva) = rva {
         let orig = priority;
         match rva {
-            // Subrender recording workers: boost to HIGHEST (+2).
-            0x43c_4140 if priority < 2 => priority = 2,
-            // Render thread (0x23cefb0 tail-calls 0x23cefe0): boost to HIGHEST (+2).
-            0x23c_efb0 | 0x23c_efe0 if priority < 2 => priority = 2,
+            // Subrender recording workers: boost NORMAL(0)/ABOVE_NORMAL(1) to HIGHEST(2).
+            // Does NOT catch IDLE(-15), LOWEST(-2), BELOW_NORMAL(-1).
+            0x43c_4140 if priority >= 0 && priority < 2 => priority = 2,
+            // Render thread (0x23cefb0 tail-calls 0x23cefe0): same boost.
+            0x23c_efb0 | 0x23c_efe0 if priority >= 0 && priority < 2 => priority = 2,
             // The title uses the same entry function (0x221c1f0) for both audio
             // mix workers (TIME_CRITICAL, priority 15) and SysDependency job
             // workers (ABOVE_NORMAL, priority 2). We distinguish them by the
@@ -507,16 +528,20 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
             //   priority 15 → audio mix → lower to NORMAL (LARP_AUDIO_PRIO).
             //   priority 2  → job worker → lower to NORMAL (LARP_JOB_PRIO).
             0x221_c1f0 if priority == 15 => {
-                priority = std::env::var("LARP_AUDIO_PRIO")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-                    .unwrap_or(0);
+                priority = clamp_priority(
+                    std::env::var("LARP_AUDIO_PRIO")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .unwrap_or(0),
+                );
             }
             0x221_c1f0 if priority == 2 => {
-                priority = std::env::var("LARP_JOB_PRIO")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-                    .unwrap_or(0);
+                priority = clamp_priority(
+                    std::env::var("LARP_JOB_PRIO")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .unwrap_or(0),
+                );
             }
             _ => {}
         }
@@ -529,6 +554,10 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
             );
         }
     }
+    // Note: THREAD_ENTRY_RVA entries are bounded by the number of title threads
+    // (~100 max per session) and are not removed. This is a deliberate trade-off:
+    // thread exit notifications would require an additional hook, and the map is
+    // small enough that cleanup is not needed for a session's lifetime.
     set(thread, priority)
 }
 
@@ -725,7 +754,7 @@ pub extern "system" fn SetThreadGroupAffinity(
 /// whole process at startup, which hurts layer threads too): `keep`/`1`
 /// ignores disable requests so wake boost stays active; `report` logs and
 /// passes through; unset/`0`/`off` passes through silently (default OFF).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Boost {
     Off,
     Report,
