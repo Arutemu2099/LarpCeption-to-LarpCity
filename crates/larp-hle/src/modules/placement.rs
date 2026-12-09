@@ -523,12 +523,15 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
         return set(thread, priority);
     }
     let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    // One-shot: remove the entry on first use. The priority adjustment only
+    // needs to happen once (at thread creation). This eliminates the thread-ID
+    // reuse problem: consumed entries cannot alias a future thread.
     let rva = if tid != 0 {
         THREAD_ENTRY_RVA
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|m| m.get(&tid).copied())
+            .as_mut()
+            .and_then(|m| m.remove(&tid))
     } else {
         None
     };
@@ -575,10 +578,6 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
             );
         }
     }
-    // Note: THREAD_ENTRY_RVA entries are bounded by the number of title threads
-    // (~100 max per session) and are not removed. This is a deliberate trade-off:
-    // thread exit notifications would require an additional hook, and the map is
-    // small enough that cleanup is not needed for a session's lifetime.
     set(thread, priority)
 }
 
@@ -1141,5 +1140,21 @@ mod tests {
         // but here we just verify the map is bounded.
         assert!(m.len() <= 260, "pre-clear len");
         m.clear(); // clean up for other tests
+    }
+
+    #[test]
+    fn thread_id_entry_removed_after_use() {
+        // Simulate: record an entry, then verify one-shot removal.
+        let mut map = super::THREAD_ENTRY_RVA.lock().unwrap();
+        let m = map.get_or_insert_with(std::collections::HashMap::new);
+        let tid = 99999u32;
+        m.insert(tid, 0x43c_4140);
+        assert!(m.contains_key(&tid), "entry should exist before lookup");
+        // Simulate the one-shot removal that SetThreadPriority does:
+        let rva = m.remove(&tid);
+        assert_eq!(rva, Some(0x43c_4140), "should return the stored RVA");
+        assert!(!m.contains_key(&tid), "entry should be gone after one-shot removal");
+        // A second lookup returns None — no stale mapping.
+        assert_eq!(m.remove(&tid), None, "second removal returns None");
     }
 }
