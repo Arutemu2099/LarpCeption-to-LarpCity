@@ -353,14 +353,15 @@ pub fn title_thread() {
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 
-/// Whether title threads get [`FTZ_DAZ`] (`LARP_DENORMALS`): unset, `flush`,
-/// or `1` flush (default ON); `keep`, `0`, or `off` leave the host's mode.
+/// Whether title threads get [`FTZ_DAZ`] (`LARP_DENORMALS`): `flush` or `1`
+/// enables; unset, `keep`, `0`, or `off` leave the host's mode (default OFF).
 fn flush_denormals() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let flush = std::env::var("LARP_DENORMALS")
-            .ok()
-            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "keep" | "0" | "off"));
+        let flush = matches!(
+            std::env::var("LARP_DENORMALS").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("flush") | Some("1")
+        );
         if flush {
             tracing::info!("title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=flush)");
         }
@@ -453,40 +454,58 @@ fn resume_created_thread(
     }
 }
 
-/// Maps thread handle → entry-point RVA for title threads created
-/// via the title's trampoline so `SetThreadPriority` can fix
-/// console-vs-PC priority inversions.
-static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+/// The title's thread-creation trampoline RVA in build 1.0.2.1. On other
+/// builds this RVA won't match the start address, so `record_thread_entry`
+/// records nothing and `SetThreadPriority` adjustments never fire.
+const TRAMPOLINE_RVA: usize = 0x221_5ea0;
 
 fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
     if thread.is_null() || parameter.is_null() {
         return;
     }
     let Some(base) = crate::runtime::main_image() else { return };
-    if (start as usize).wrapping_sub(base) != 0x221_5ea0 {
+    if (start as usize).wrapping_sub(base) != TRAMPOLINE_RVA {
         return;
     }
+    let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    if tid == 0 { return; }
     let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
     let rva = real_fn.wrapping_sub(base);
     let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(std::collections::HashMap::new).insert(thread as usize, rva);
+    map.get_or_insert_with(std::collections::HashMap::new).insert(tid, rva);
 }
 
 /// Adjusts console thread priorities that cause priority inversion on PC:
 /// boosts Subrender and Render to HIGHEST, lowers pure-CPU audio and job
 /// workers so they don't preempt GPU-feeding threads.
+///
+/// Build 1.0.2.1 RVAs only; on other builds the lookup never matches and
+/// the call passes through unchanged.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32) -> i32 {
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
-    let rva = THREAD_ENTRY_RVA
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&(thread as usize)).copied());
+    let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    let rva = if tid != 0 {
+        THREAD_ENTRY_RVA
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&tid).copied())
+    } else {
+        None
+    };
     if let Some(rva) = rva {
         let orig = priority;
         match rva {
+            // Subrender recording workers: boost to HIGHEST (+2).
             0x43c_4140 if priority < 2 => priority = 2,
+            // Render thread (0x23cefb0 tail-calls 0x23cefe0): boost to HIGHEST (+2).
             0x23c_efb0 | 0x23c_efe0 if priority < 2 => priority = 2,
+            // The title uses the same entry function (0x221c1f0) for both audio
+            // mix workers (TIME_CRITICAL, priority 15) and SysDependency job
+            // workers (ABOVE_NORMAL, priority 2). We distinguish them by the
+            // priority the title requests:
+            //   priority 15 → audio mix → lower to NORMAL (LARP_AUDIO_PRIO).
+            //   priority 2  → job worker → lower to NORMAL (LARP_JOB_PRIO).
             0x221_c1f0 if priority == 15 => {
                 priority = std::env::var("LARP_AUDIO_PRIO")
                     .ok()
@@ -546,9 +565,8 @@ pub extern "system" fn CreateThread(
         thread
     };
     if bound_to().is_none() {
-        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
-        record_thread_entry(thread, orig_start, orig_parameter);
-        return thread;
+        // Not a title thread — don't record its entry RVA and don't bind it.
+        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
@@ -704,9 +722,9 @@ pub extern "system" fn SetThreadGroupAffinity(
 
 /// What `LARP_PRIORITY_BOOST` asks for about the title's
 /// `SetProcessPriorityBoost` (the title disables Windows wake boost for the
-/// whole process at startup, which hurts layer threads too): `keep`/`1`/unset
-/// (default ON) ignores disable requests so wake boost stays active; `report`
-/// logs and passes through; `0`/`off` passes through silently.
+/// whole process at startup, which hurts layer threads too): `keep`/`1`
+/// ignores disable requests so wake boost stays active; `report` logs and
+/// passes through; unset/`0`/`off` passes through silently (default OFF).
 #[derive(Clone, Copy, PartialEq)]
 enum Boost {
     Off,
@@ -717,9 +735,9 @@ enum Boost {
 fn boost_mode() -> Boost {
     static MODE: OnceLock<Boost> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LARP_PRIORITY_BOOST").as_deref().map(str::trim) {
-        Err(_) | Ok("1") | Ok("keep") => Boost::Keep,
-        Ok("") | Ok("0") | Ok("off") => Boost::Off,
+        Ok("1") | Ok("keep") => Boost::Keep,
         Ok("report") => Boost::Report,
+        Err(_) | Ok("") | Ok("0") | Ok("off") => Boost::Off,
         Ok(other) => {
             tracing::warn!("priority boost: LARP_PRIORITY_BOOST={other} is not keep/report/off; off");
             Boost::Off
@@ -768,11 +786,10 @@ pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i3
         let id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32)(process);
         id != 0 && id == host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)()
     };
-    if disable != 0 && mode == Boost::Keep {
+    if disable != 0 && mode == Boost::Keep && own {
         BOOST_CALLS[2].fetch_add(1, Relaxed);
         tracing::info!(
             disable,
-            own_process = own,
             calls = BOOST_CALLS[0].load(Relaxed),
             boost_now = boost_now_text(),
             "priority boost (LARP_PRIORITY_BOOST=keep): title SetProcessPriorityBoost(disable=1) answered done, not passed on"
@@ -1011,5 +1028,32 @@ mod tests {
             assert_eq!(seen[0] & super::FTZ_DAZ, super::FTZ_DAZ, "mxcsr {:#x}", seen[0]);
         }
         super::host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut std::ffi::c_void) -> i32)(thread);
+    }
+
+    #[test]
+    fn record_thread_entry_ignores_non_trampoline_start() {
+        let fake_thread = 0xDEAD as *mut std::ffi::c_void;
+        let wrong_start = 0x1234 as *const std::ffi::c_void;
+        let param = 0x5678 as *mut std::ffi::c_void;
+        super::record_thread_entry(fake_thread, wrong_start, param);
+        let map = super::THREAD_ENTRY_RVA.lock().unwrap();
+        let has_entry = map.as_ref().is_some_and(|m| !m.is_empty());
+        assert!(!has_entry, "should not record entry for non-trampoline start");
+    }
+
+    #[test]
+    fn record_thread_entry_ignores_null_thread() {
+        super::record_thread_entry(
+            std::ptr::null_mut(),
+            0x1234 as *const std::ffi::c_void,
+            0x5678 as *mut std::ffi::c_void,
+        );
+    }
+
+    #[test]
+    fn boost_mode_defaults_to_off() {
+        // Without LARP_PRIORITY_BOOST set, the default is Off.
+        let mode = super::boost_mode();
+        assert_eq!(mode, super::Boost::Off, "default should be Off (opt-in)");
     }
 }
