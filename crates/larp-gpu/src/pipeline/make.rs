@@ -680,7 +680,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     wait_for(p, frame);
                 } else {
                     wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    if p.made.get().is_none() && (p.lasting() || cull) && p.asked.load(Ordering::Relaxed) == frame {
                         wait_lasting(p, frame);
                     }
                 }
@@ -2734,6 +2734,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -2764,6 +2765,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

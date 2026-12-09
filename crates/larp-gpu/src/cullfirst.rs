@@ -1,5 +1,5 @@
 //! The title's culling on the card never runs without its pipelines
-//! (`LARP_CULL_FIRST`, on; `=0` as before). Ported from DILIH / GimzzyLarp.
+//! (`LARP_CULL_FIRST`, off by default; `=1` enables). Ported from DILIH / GimzzyLarp.
 //!
 //! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`,
 //! `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`), resets its counts
@@ -121,5 +121,19 @@ mod tests {
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
         assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+    }
+
+    #[test]
+    fn of_container_tags_depth_pyramid() {
+        assert!(of_container("compute", b"a:CS_DepthPyramid2_abcdef01_Wrapped"));
+        assert!(of_container("pixel", b"a:PS_DownsampleMinDepth_12345678_Wrapped"));
+        assert!(!of_container("compute", b"a:CS_Tonemap_abcdef01_Wrapped"));
+    }
+
+    #[test]
+    fn of_container_rejects_non_cull_shaders() {
+        assert!(!of_container("compute", b"a:CS_LodBlend_00000000_Wrapped"));
+        assert!(!of_container("compute", b"a:CS_RaytracingResolve_a56bfb9c_Wrapped"));
+        assert!(!of_container("pixel", b"a:PS_Composite_97148495_Wrapped"));
     }
 }
