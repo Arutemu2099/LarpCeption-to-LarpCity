@@ -264,7 +264,7 @@ impl Config {
         let get = |k: &str| std::env::var(k).ok();
         let master = get("LARP_RECOMP");
         Self::parse(
-            Some(master.as_deref().unwrap_or("1")),
+            Some(master.as_deref().unwrap_or("0")),
             get("LARP_RECOMP_TABLES").as_deref(),
             get("LARP_RECOMP_RING").as_deref(),
             get("LARP_RECOMP_READBACK").as_deref(),

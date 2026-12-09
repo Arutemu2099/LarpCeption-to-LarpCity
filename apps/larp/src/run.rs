@@ -273,10 +273,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // Native-Rust recompilation of hot pure-CPU title functions (LARP_RECOMP=1,
-    // default ON for Mode 1 safe CPU set; LARP_RECOMP=0 disables).
-    // Build 1.0.2.1 only.
-    if hash.starts_with("b99f876b74d4a77f") {
+    // Native-Rust recompilation of hot pure-CPU title functions (LARP_RECOMP=1
+    // to enable; default off until per-subsystem measurements are provided).
+    // Build 1.0.2.1 only (full BLAKE3 gate).
+    if hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" {
         let _recomp = unsafe {
             larp_recomp::apply_asked(
                 image.base(),
