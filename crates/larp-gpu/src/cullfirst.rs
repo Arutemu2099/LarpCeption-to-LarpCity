@@ -62,14 +62,14 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
-/// `LARP_CULL_FIRST` (on by default; `0`/`off` disables).
+/// `LARP_CULL_FIRST` (off by default; `1`/`on` enables).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_CULL_FIRST").is_ok_and(|v| {
+        let on = std::env::var("LARP_CULL_FIRST").is_ok_and(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no"
+                "1" | "on" | "true" | "yes"
             )
         });
         tracing::info!(
