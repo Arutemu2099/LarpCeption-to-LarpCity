@@ -620,11 +620,25 @@ pub extern "system" fn CreateThread(
         thread
     };
     if bound_to().is_none() {
-        // Not bound to a core group, but still record the thread's entry RVA
-        // so LARP_PRIORITY_REWRITE can adjust its priority in the default
-        // affinity mode.
-        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        // Create suspended so the mapping exists before the thread can call
+        // SetThreadPriority — the one-shot rewrite consumes the entry on
+        // first lookup and would miss if the thread ran first.
+        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
+        if thread.is_null() {
+            return thread;
+        }
         record_thread_entry(thread, orig_start, orig_parameter);
+        if !resume_created_thread(
+            thread,
+            flags,
+            |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+            |thread| {
+                host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+            },
+        ) {
+            tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+            return std::ptr::null_mut();
+        }
         return thread;
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
@@ -1166,5 +1180,38 @@ mod tests {
         assert!(!m.contains_key(&tid), "entry should be gone after one-shot removal");
         // A second lookup returns None — no stale mapping.
         assert_eq!(m.remove(&tid), None, "second removal returns None");
+    }
+
+    #[test]
+    fn unbound_path_creates_suspended_then_resumes() {
+        // Verify the contract: resume_created_thread resumes when
+        // CREATE_SUSPENDED was NOT in the caller's flags, and leaves
+        // it suspended when it WAS.  This is the ordering guarantee
+        // that lets record_thread_entry insert the mapping before the
+        // thread can call SetThreadPriority.
+        let resumed = std::cell::Cell::new(false);
+        let closed = std::cell::Cell::new(false);
+
+        // Caller did NOT ask for CREATE_SUSPENDED → thread must be resumed.
+        let ok = super::resume_created_thread(
+            0x1 as *mut std::ffi::c_void,
+            0, // no CREATE_SUSPENDED
+            |_| { resumed.set(true); 1 },
+            |_| { closed.set(true); },
+        );
+        assert!(ok, "resume should succeed");
+        assert!(resumed.get(), "thread must be resumed when caller did not pass CREATE_SUSPENDED");
+        assert!(!closed.get(), "thread must not be closed on success");
+
+        // Caller DID ask for CREATE_SUSPENDED → thread stays suspended.
+        resumed.set(false);
+        let ok = super::resume_created_thread(
+            0x1 as *mut std::ffi::c_void,
+            super::CREATE_SUSPENDED,
+            |_| { resumed.set(true); 1 },
+            |_| {},
+        );
+        assert!(ok, "should return true for caller-suspended");
+        assert!(!resumed.get(), "thread must NOT be resumed when caller passed CREATE_SUSPENDED");
     }
 }
