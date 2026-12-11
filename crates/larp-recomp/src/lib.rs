@@ -125,21 +125,28 @@ fn near_exec(near_addr: usize) -> Option<usize> {
 }
 
 #[cfg(windows)]
-unsafe fn write_code_bytes(at: usize, bytes: &[u8]) -> Result<(), &'static str> {
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    BeforeWrite(&'static str),
+    AfterWrite(&'static str),
+}
+
+#[cfg(windows)]
+unsafe fn write_code_bytes(at: usize, bytes: &[u8]) -> Result<(), WriteError> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut old: u32 = 0;
     // SAFETY: caller guarantees `[at, at + bytes.len())` is mapped title code and no thread executes it yet.
     if unsafe { VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-        return Err("VirtualProtect failed");
+        return Err(WriteError::BeforeWrite("VirtualProtect failed"));
     }
     // SAFETY: page is now writable and owned before title threads start.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
         let _ = FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
         if VirtualProtect(at as *const _, bytes.len(), old, &mut old) == 0 {
-            return Err("VirtualProtect restore failed — page left writable+executable");
+            return Err(WriteError::AfterWrite("VirtualProtect restore failed — page left writable+executable"));
         }
     }
     Ok(())
@@ -226,7 +233,7 @@ pub(crate) unsafe fn install_detour(base: usize, size: usize, pool: &mut DetourP
     // SAFETY: verified >= 5 bytes inside mapped image, no thread running yet.
     match unsafe { write_code_bytes(at, &jump) } {
         Ok(()) => RecompStatus::Done,
-        Err(why) => RecompStatus::Failed(why),
+        Err(e) => RecompStatus::Failed(match e { WriteError::BeforeWrite(s) | WriteError::AfterWrite(s) => s }),
     }
 }
 

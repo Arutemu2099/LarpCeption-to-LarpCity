@@ -185,10 +185,12 @@ pub(crate) unsafe fn install(
                     "surgical recomp [mem]: replaced"
                 );
             }
-            Err(why) => {
+            Err(e) => {
+                let bytes_written = matches!(e, super::WriteError::AfterWrite(_));
+                let why = match e { super::WriteError::BeforeWrite(s) | super::WriteError::AfterWrite(s) => s };
                 tracing::warn!(func = targets[i].name, why, "surgical recomp [mem]: write_code_bytes failed — rolling back");
-                // Roll back all previously patched entries.
-                for j in 0..i {
+                let rollback_end = if bytes_written { i + 1 } else { i };
+                for j in 0..rollback_end {
                     let (rollback_at, _) = &stubs[j];
                     // SAFETY: restoring verified original bytes.
                     let _ = unsafe { super::write_code_bytes(*rollback_at, &originals[j]) };
