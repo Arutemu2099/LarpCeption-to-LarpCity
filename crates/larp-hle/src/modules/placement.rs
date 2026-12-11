@@ -489,6 +489,12 @@ fn resume_created_thread(
 /// records nothing and `SetThreadPriority` adjustments never fire.
 const TRAMPOLINE_RVA: usize = 0x221_5ea0;
 
+/// Maps thread ID → entry-point RVA for title threads created via the
+/// title's trampoline so `SetThreadPriority` can fix console-vs-PC priority
+/// inversions. Uses thread IDs (unique during lifetime) instead of handles
+/// to avoid the handle-reuse problem.
+static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<u32, usize>>> = Mutex::new(None);
+
 fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
     if thread.is_null() || parameter.is_null() {
         return;
@@ -614,8 +620,12 @@ pub extern "system" fn CreateThread(
         thread
     };
     if bound_to().is_none() {
-        // Not a title thread — don't record its entry RVA and don't bind it.
-        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        // Not bound to a core group, but still record the thread's entry RVA
+        // so LARP_PRIORITY_REWRITE can adjust its priority in the default
+        // affinity mode.
+        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        record_thread_entry(thread, orig_start, orig_parameter);
+        return thread;
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
